@@ -92,16 +92,34 @@ local function logOnce(key, msg, every)
 end
 
 ----------------------------------------------------------------------
+-- isolation des appels au jeu
+----------------------------------------------------------------------
+-- require/Fsys peuvent abaisser l'identité du thread appelant, qui ne peut alors plus
+-- créer d'Instance dans l'UI. Tout code du jeu tourne donc dans un thread fils.
+-- Retour identique à pcall.
+local function isolated(fn, ...)
+    local caller = coroutine.running()
+    local args = table.pack(...)
+    local result
+    task.spawn(function()
+        result = table.pack(pcall(fn, table.unpack(args, 1, args.n)))
+        if coroutine.status(caller) == "suspended" then task.spawn(caller) end
+    end)
+    if not result then coroutine.yield() end
+    return table.unpack(result, 1, result.n)
+end
+
+----------------------------------------------------------------------
 -- modules du jeu
 ----------------------------------------------------------------------
 local fsysLoad
-pcall(function() fsysLoad = require(RS:WaitForChild("Fsys", 20)).load end)
+isolated(function() fsysLoad = require(RS:WaitForChild("Fsys", 20)).load end)
 
 local modCache = {}
 local function M(name)
     if modCache[name] then return modCache[name] end
     if not fsysLoad then return nil end
-    local ok, m = pcall(fsysLoad, name)
+    local ok, m = isolated(fsysLoad, name)
     if ok and m then
         modCache[name] = m
         return m
@@ -113,7 +131,7 @@ end
 local furnHelper
 local function Furn()
     if furnHelper ~= nil then return furnHelper or nil end
-    local ok, m = pcall(function()
+    local ok, m = isolated(function()
         return require(RS.new.modules.Ailments.Helpers.AilmentsFurnitureHelper)
     end)
     furnHelper = ok and m or false
@@ -124,7 +142,7 @@ end
 local function cd(key)
     local C = M("ClientData")
     if not C then return nil end
-    local ok, v = pcall(C.get, key)
+    local ok, v = isolated(C.get, key)
     if ok then return v end
     return nil
 end
@@ -133,7 +151,9 @@ local function remote(name)
     local r = API:FindFirstChild(name)
     if r then return r end
     local R = M("RouterClient")
-    return R and R.get(name)
+    if not R then return nil end
+    local ok, found = isolated(R.get, name)
+    return ok and found or nil
 end
 
 local function fire(name, ...)
@@ -230,7 +250,10 @@ local gui = new("ScreenGui", {
     ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 })
 if syn and syn.protect_gui then pcall(syn.protect_gui, gui) end
-gui.Parent = guiParent()
+local container = guiParent()
+local stale = container:FindFirstChild("AdoptMeHub") -- reste d'un lancement interrompu
+if stale then stale:Destroy() end
+gui.Parent = container
 
 local toasts = new("Frame", { Parent = gui, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 64),
     Size = UDim2.fromOffset(250, 300), BackgroundTransparency = 1 })
@@ -432,6 +455,7 @@ local ORDER = { "sleepy", "hungry", "thirsty", "dirty", "toilet", "bored", "sick
 local AREAS = {
     school = { dest = "School" },
     salon = { dest = "Salon" },
+    cat_cafe = { dest = "CatCafe" },
     pizza_party = { dest = "PizzaShop" },
     camping = { dest = "MainMap", path = { "Campsite", "CampsiteOrigin" } },
     beach_party = { dest = "MainMap", path = { "Beach", "BeachPartyNavTarget" } },
@@ -447,7 +471,7 @@ end
 local function primaryPet()
     local EP = M("EquippedPets")
     if not EP then return nil end
-    local ok, list = pcall(EP.get_equipped_char_wrappers)
+    local ok, list = isolated(EP.get_equipped_char_wrappers)
     if not ok or type(list) ~= "table" then return nil end
     return (list.wrappers or list)[1]
 end
@@ -467,7 +491,7 @@ end
 local function currentLocationId()
     local IM = M("InteriorsM")
     if not IM then return nil end
-    local ok, loc = pcall(IM.get_current_location)
+    local ok, loc = isolated(IM.get_current_location)
     if not ok then return nil end
     if type(loc) == "table" then
         return tostring(loc.destination_id or loc.interior_name or loc.name or loc.id)
@@ -480,7 +504,7 @@ local function travel(dest)
     local IM = M("InteriorsM")
     if not IM then return false end
     local opts = dest == "housing" and { house_owner = LP } or {}
-    local ok, err = pcall(IM.enter_smooth, dest, "MainDoor", opts)
+    local ok, err = isolated(IM.enter_smooth, dest, "MainDoor", opts)
     if not ok then
         log("enter_smooth(" .. dest .. "): " .. tostring(err))
         return false
@@ -522,14 +546,14 @@ end
 local function findInteraction(kind)
     local IE, F = M("InteractionsEngine"), Furn()
     if not IE or not F then return nil end
-    local ok, list = pcall(function() return IE:get_interactions() end)
+    local ok, list = isolated(function() return IE:get_interactions() end)
     if not ok or type(list) ~= "table" then return nil end
     for _, it in ipairs(list) do
-        local okv, vis = pcall(function() return it:get_visibility() and not it:is_hidden() end)
+        local okv, vis = isolated(function() return it:get_visibility() and not it:is_hidden() end)
         if okv and vis and it.tag == kind then
             local model = it.part and it.part.Parent and it.part.Parent.Parent
             if model then
-                local okm, valid = pcall(F.is_furniture_model_valid, model, kind)
+                local okm, valid = isolated(F.is_furniture_model_valid, model, kind)
                 if okm and valid then return it end
             end
         end
@@ -589,6 +613,25 @@ local function doArea(pet, kind, area)
     end)
 end
 
+-- mêmes remotes que FocusPetAppPetting ; le nombre de caresses requis est inconnu, on borne à 60 s
+local function doPetMe(pet)
+    local char = pet.char
+    if not char then return false end
+    log("'pet_me': caresses")
+    if not fire("AdoptAPI/FocusPet", char) then
+        log("AdoptAPI/FocusPet indisponible")
+        return false
+    end
+    task.wait(1)
+    local ok = waitCleared(pet, "pet_me", 60, function()
+        fire("PetAPI/PetPetted", pet.pet_unique, LP)
+        fire("AilmentsAPI/ProgressPetMeAilment", pet.pet_unique)
+        task.wait(1) -- avec l'attente de waitCleared : un envoi toutes les 2 s
+    end)
+    fire("AdoptAPI/UnfocusPet", char)
+    return ok
+end
+
 local function doneOrBlock(ok, kind)
     if ok then
         stats.done = stats.done + 1
@@ -609,7 +652,12 @@ local function ailmentStep()
 
     for kind in pairs(kinds) do
         local area = AREAS[kind]
-        if area then
+        if kind == "pet_me" then
+            if (blocked[kind] or 0) < now then
+                doneOrBlock(doPetMe(pet), kind)
+                return
+            end
+        elseif area then
             if (blocked[kind] or 0) < now then
                 doneOrBlock(doArea(pet, kind, area), kind)
                 return
@@ -631,7 +679,7 @@ local function ailmentStep()
     for _, kind in ipairs(ORDER) do
         -- "bored" est traité par AREAS
         if kinds[kind] and not AREAS[kind] and (blocked[kind] or 0) < now then
-            local ok, r = pcall(F.find_furniture_position, kind)
+            local ok, r = isolated(F.find_furniture_position, kind)
             local pos = nil
             if ok and typeof(r) == "Vector3" then pos = r end
             if ok and typeof(r) == "CFrame" then pos = r.Position end
@@ -672,7 +720,7 @@ local function eggCatalog()
     local gumball
     local E = M("EggEvent")
     if E then
-        local ok, item = pcall(E.get_gumball_machine_item)
+        local ok, item = isolated(E.get_gumball_machine_item)
         gumball = ok and item and item.id
     end
     for kind, e in pairs(db.pets) do
