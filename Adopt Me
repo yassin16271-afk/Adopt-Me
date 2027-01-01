@@ -1,0 +1,1228 @@
+--[[
+    ADOPT ME HUB v3
+    Ouvrir/fermer : clique le rond (draggable) ou RightShift
+
+    Modules du jeu (dump HeapDumpsA), chargés via Fsys.load :
+      ClientData, UIManager, InteractionsEngine, InteriorsM, EquippedPets,
+      InventoryDB, EggEvent, RouterClient, AilmentsFurnitureHelper
+    Remotes : PayAPI/Collect, IdleProgressionAPI/CommitAllProgression,
+      ShopAPI/BuyItem, ToolAPI/Equip
+]]
+-- Non testé en jeu. L'onglet Log dit ce qui casse.
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local TS = game:GetService("TweenService")
+local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local CoreGui = game:GetService("CoreGui")
+local VirtualUser = game:GetService("VirtualUser")
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
+local LP = Players.LocalPlayer
+
+local env = (getgenv and getgenv()) or _G
+if env.__AdoptHub then pcall(env.__AdoptHub) end
+
+local ICON = "rbxthumb://type=Asset&id=422097287&w=420&h=420"
+local CONFIG_FILE = "AdoptMeHub.json"
+
+local API = RS:WaitForChild("API", 20)
+if not API then
+    warn("[AdoptHub] ReplicatedStorage.API introuvable, mauvais jeu ?")
+    return
+end
+
+----------------------------------------------------------------------
+-- état
+----------------------------------------------------------------------
+local alive = true
+local conns = {}
+local flags = {}
+local cfg = { flags = {}, values = {} }
+local stats = { start = os.clock(), pay = 0, done = 0, startMoney = nil }
+
+pcall(function()
+    if isfile and readfile and isfile(CONFIG_FILE) then
+        local t = HttpService:JSONDecode(readfile(CONFIG_FILE))
+        if type(t) == "table" then
+            cfg.flags = type(t.flags) == "table" and t.flags or {}
+            cfg.values = type(t.values) == "table" and t.values or {}
+        end
+    end
+end)
+cfg.flags.autobuy = nil -- l'achat auto repart toujours OFF
+
+local function bind(sig, fn)
+    local c = sig:Connect(fn)
+    table.insert(conns, c)
+    return c
+end
+
+local function saveNow()
+    if not writefile then return false end
+    return (pcall(function() writefile(CONFIG_FILE, HttpService:JSONEncode(cfg)) end))
+end
+
+local saveQueued = false
+local function scheduleSave()
+    if saveQueued then return end
+    saveQueued = true
+    task.delay(1, function()
+        saveQueued = false
+        saveNow()
+    end)
+end
+
+----------------------------------------------------------------------
+-- log
+----------------------------------------------------------------------
+local logLines, logOnceAt = {}, {}
+local logBox
+local function log(msg)
+    table.insert(logLines, os.date("%H:%M:%S") .. "  " .. tostring(msg))
+    while #logLines > 80 do table.remove(logLines, 1) end
+    if logBox then logBox.Text = table.concat(logLines, "\n") end
+end
+local function logOnce(key, msg, every)
+    local now = os.clock()
+    if logOnceAt[key] and now - logOnceAt[key] < (every or 60) then return end
+    logOnceAt[key] = now
+    log(msg)
+end
+
+----------------------------------------------------------------------
+-- modules du jeu
+----------------------------------------------------------------------
+local fsysLoad
+pcall(function() fsysLoad = require(RS:WaitForChild("Fsys", 20)).load end)
+
+local modCache = {}
+local function M(name)
+    if modCache[name] then return modCache[name] end
+    if not fsysLoad then return nil end
+    local ok, m = pcall(fsysLoad, name)
+    if ok and m then
+        modCache[name] = m
+        return m
+    end
+    logOnce("load_" .. name, "load('" .. name .. "') a échoué: " .. tostring(m), 30)
+    return nil
+end
+
+local furnHelper
+local function Furn()
+    if furnHelper ~= nil then return furnHelper or nil end
+    local ok, m = pcall(function()
+        return require(RS.new.modules.Ailments.Helpers.AilmentsFurnitureHelper)
+    end)
+    furnHelper = ok and m or false
+    if not ok then log("AilmentsFurnitureHelper: " .. tostring(m)) end
+    return furnHelper or nil
+end
+
+local function cd(key)
+    local C = M("ClientData")
+    if not C then return nil end
+    local ok, v = pcall(C.get, key)
+    if ok then return v end
+    return nil
+end
+
+local function remote(name)
+    local r = API:FindFirstChild(name)
+    if r then return r end
+    local R = M("RouterClient")
+    return R and R.get(name)
+end
+
+local function fire(name, ...)
+    local r = remote(name)
+    if r and r:IsA("RemoteEvent") then
+        return (pcall(r.FireServer, r, ...))
+    end
+    return false
+end
+
+local function getChar() return LP.Character end
+local function getHRP()
+    local c = getChar()
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+local function getHum()
+    local c = getChar()
+    return c and c:FindFirstChildOfClass("Humanoid")
+end
+
+local function comma(n)
+    n = math.floor(tonumber(n) or 0)
+    local out = tostring(math.abs(n)):reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+    return (n < 0 and "-" or "") .. out
+end
+
+----------------------------------------------------------------------
+-- UI : thème, helpers, fenêtre
+----------------------------------------------------------------------
+local T = {
+    bg = Color3.fromRGB(13, 15, 28),
+    panel = Color3.fromRGB(19, 22, 40),
+    card = Color3.fromRGB(28, 32, 56),
+    cardHi = Color3.fromRGB(38, 44, 76),
+    off = Color3.fromRGB(56, 62, 98),
+    text = Color3.fromRGB(240, 244, 255),
+    sub = Color3.fromRGB(148, 158, 196),
+    accent = Color3.fromRGB(0, 214, 255),
+    accent2 = Color3.fromRGB(255, 92, 190),
+    good = Color3.fromRGB(94, 234, 160),
+    warn = Color3.fromRGB(255, 196, 87),
+    bad = Color3.fromRGB(255, 95, 115),
+}
+local WHITE = Color3.new(1, 1, 1)
+
+local function new(class, props)
+    local o = Instance.new(class)
+    local parent
+    for k, v in pairs(props) do
+        if k == "Parent" then parent = v else o[k] = v end
+    end
+    if parent then o.Parent = parent end
+    return o
+end
+
+local function corner(o, px, scale)
+    new("UICorner", { CornerRadius = UDim.new(scale or 0, px or 8), Parent = o })
+end
+
+local function tw(o, t, props, style, dir)
+    TS:Create(o, TweenInfo.new(t, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out), props):Play()
+end
+
+local function txt(props)
+    local d = {
+        BackgroundTransparency = 1, Font = Enum.Font.Gotham, TextColor3 = T.text, TextSize = 13,
+        TextXAlignment = Enum.TextXAlignment.Left, BorderSizePixel = 0, Text = "",
+    }
+    for k, v in pairs(props) do d[k] = v end
+    return new("TextLabel", d)
+end
+
+local function grad(parent, a, b, rot)
+    return new("UIGradient", { Color = ColorSequence.new(a or T.accent, b or T.accent2), Rotation = rot or 0, Parent = parent })
+end
+
+local order = 0
+local function nextOrder()
+    order = order + 1
+    return order
+end
+
+local function guiParent()
+    if gethui then
+        local ok, h = pcall(gethui)
+        if ok and h then return h end
+    end
+    if pcall(function() return CoreGui.RobloxGui end) then return CoreGui end
+    return LP:WaitForChild("PlayerGui")
+end
+
+local gui = new("ScreenGui", {
+    Name = "AdoptMeHub", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 999,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+})
+if syn and syn.protect_gui then pcall(syn.protect_gui, gui) end
+gui.Parent = guiParent()
+
+local toasts = new("Frame", { Parent = gui, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 64),
+    Size = UDim2.fromOffset(250, 300), BackgroundTransparency = 1 })
+new("UIListLayout", { Parent = toasts, Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder })
+
+local lastToast = {}
+local function toast(text, kind)
+    if not alive then return end
+    if lastToast[text] and os.clock() - lastToast[text] < 5 then return end
+    lastToast[text] = os.clock()
+    local col = (kind == "good" and T.good) or (kind == "bad" and T.bad) or (kind == "warn" and T.warn) or T.accent
+    local f = new("CanvasGroup", { Parent = toasts, Size = UDim2.new(1, 0, 0, 40), BackgroundColor3 = T.panel,
+        GroupTransparency = 1, LayoutOrder = nextOrder() })
+    corner(f, 10)
+    new("Frame", { Parent = f, Size = UDim2.new(0, 4, 1, 0), BackgroundColor3 = col, BorderSizePixel = 0 })
+    txt({ Parent = f, Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -22, 1, 0), Text = text,
+        TextWrapped = true, TextSize = 12, Font = Enum.Font.GothamMedium })
+    tw(f, 0.2, { GroupTransparency = 0 })
+    task.delay(3.2, function()
+        if f.Parent then
+            tw(f, 0.3, { GroupTransparency = 1 })
+            task.wait(0.32)
+            f:Destroy()
+        end
+    end)
+end
+
+local win = new("CanvasGroup", { Name = "Window", Parent = gui, AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(620, 400), BackgroundColor3 = T.bg,
+    BorderSizePixel = 0, GroupTransparency = 1, Visible = false })
+corner(win, 16)
+grad(new("UIStroke", { Parent = win, Thickness = 1.5, Color = WHITE, Transparency = 0.25 }), nil, nil, 35)
+local winScale = new("UIScale", { Parent = win, Scale = 0.7 })
+
+local header = new("Frame", { Parent = win, Size = UDim2.new(1, 0, 0, 50), BackgroundColor3 = T.panel, BorderSizePixel = 0 })
+local title = txt({ Parent = header, Position = UDim2.fromOffset(18, 0), Size = UDim2.new(0, 190, 1, 0),
+    Text = "ADOPT ME HUB", Font = Enum.Font.GothamBlack, TextSize = 18, TextColor3 = WHITE })
+grad(title)
+txt({ Parent = header, Position = UDim2.fromOffset(200, 0), Size = UDim2.new(0, 200, 1, 0),
+    Text = "v3.0  -  RightShift", TextSize = 11, TextColor3 = T.sub })
+local closeBtn = new("TextButton", { Parent = header, AnchorPoint = Vector2.new(1, 0.5),
+    Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(30, 30), BackgroundColor3 = T.card,
+    Text = "✕", TextColor3 = T.sub, Font = Enum.Font.GothamBold, TextSize = 14 })
+corner(closeBtn, 0, 1)
+
+local sidebar = new("Frame", { Parent = win, Position = UDim2.fromOffset(0, 50), Size = UDim2.new(0, 140, 1, -50),
+    BackgroundColor3 = T.panel, BorderSizePixel = 0 })
+new("UIListLayout", { Parent = sidebar, Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder })
+new("UIPadding", { Parent = sidebar, PaddingTop = UDim.new(0, 8), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) })
+
+local content = new("Frame", { Parent = win, Position = UDim2.fromOffset(152, 60), Size = UDim2.new(1, -162, 1, -70),
+    BackgroundTransparency = 1 })
+
+----------------------------------------------------------------------
+-- onglets et widgets
+----------------------------------------------------------------------
+local tabs = {}
+local function selectTab(name)
+    for n, t in pairs(tabs) do
+        local on = n == name
+        t.page.Visible = on
+        tw(t.btn, 0.18, { BackgroundTransparency = on and 0 or 1 })
+        tw(t.lbl, 0.18, { TextColor3 = on and WHITE or T.sub })
+    end
+end
+
+local function addTab(name, glyph)
+    local btn = new("TextButton", { Parent = sidebar, Size = UDim2.new(1, 0, 0, 36), BackgroundColor3 = WHITE,
+        BackgroundTransparency = 1, Text = "", AutoButtonColor = false, LayoutOrder = nextOrder() })
+    corner(btn, 10)
+    grad(btn, nil, nil, 20)
+    local lbl = txt({ Parent = btn, Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -12, 1, 0),
+        Text = glyph .. "   " .. name, Font = Enum.Font.GothamBold, TextColor3 = T.sub })
+    local page = new("ScrollingFrame", { Parent = content, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1,
+        BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = T.accent, CanvasSize = UDim2.new(),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false })
+    new("UIListLayout", { Parent = page, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder })
+    new("UIPadding", { Parent = page, PaddingRight = UDim.new(0, 8), PaddingBottom = UDim.new(0, 10) })
+    tabs[name] = { btn = btn, lbl = lbl, page = page }
+    bind(btn.MouseButton1Click, function() selectTab(name) end)
+    return page
+end
+
+local function Section(page, name)
+    txt({ Parent = page, Size = UDim2.new(1, 0, 0, 22), Text = string.upper(name), Font = Enum.Font.GothamBold,
+        TextSize = 11, TextColor3 = T.accent, LayoutOrder = nextOrder() })
+end
+
+local function card(page, h, class)
+    local r = new(class or "Frame", { Parent = page, Size = UDim2.new(1, 0, 0, h), BackgroundColor3 = T.card,
+        LayoutOrder = nextOrder() })
+    corner(r, 10)
+    return r
+end
+
+local function labels(r, name, desc, reserved)
+    txt({ Parent = r, Position = UDim2.fromOffset(14, 8), Size = UDim2.new(1, -reserved, 0, 18), Text = name,
+        Font = Enum.Font.GothamBold })
+    txt({ Parent = r, Position = UDim2.fromOffset(14, 27), Size = UDim2.new(1, -reserved, 0, 18), Text = desc,
+        TextSize = 11, TextColor3 = T.sub })
+end
+
+local function Toggle(page, key, name, desc, defaultOn, cb)
+    local r = card(page, 54, "TextButton")
+    r.Text = ""
+    r.AutoButtonColor = false
+    labels(r, name, desc, 80)
+    local sw = new("Frame", { Parent = r, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0),
+        Size = UDim2.fromOffset(44, 24), BackgroundColor3 = T.off })
+    corner(sw, 0, 1)
+    local knob = new("Frame", { Parent = sw, Size = UDim2.fromOffset(18, 18), Position = UDim2.fromOffset(3, 3),
+        BackgroundColor3 = WHITE })
+    corner(knob, 0, 1)
+    local g = grad(sw)
+    g.Enabled = false
+    local function set(v, save)
+        flags[key] = v
+        g.Enabled = v
+        tw(sw, 0.16, { BackgroundColor3 = v and WHITE or T.off })
+        tw(knob, 0.16, { Position = UDim2.fromOffset(v and 23 or 3, 3) }, Enum.EasingStyle.Back)
+        if save then
+            cfg.flags[key] = v
+            scheduleSave()
+        end
+        if cb then task.spawn(cb, v) end
+    end
+    bind(r.MouseButton1Click, function() set(not flags[key], true) end)
+    local start = cfg.flags[key]
+    if start == nil then start = defaultOn end
+    flags[key] = false
+    if start then set(true, false) end
+end
+
+local function Button(page, name, desc, btnText, cb)
+    local r = card(page, 54)
+    labels(r, name, desc, 130)
+    local b = new("TextButton", { Parent = r, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0),
+        Size = UDim2.fromOffset(92, 32), BackgroundColor3 = WHITE, Text = btnText, TextColor3 = WHITE,
+        Font = Enum.Font.GothamBold, TextSize = 12 })
+    corner(b, 9)
+    grad(b, nil, nil, 20)
+    bind(b.MouseButton1Click, function() task.spawn(cb) end)
+end
+
+local function Slider(page, key, name, min, max, default, cb)
+    local r = card(page, 60)
+    txt({ Parent = r, Position = UDim2.fromOffset(14, 8), Size = UDim2.new(1, -100, 0, 18), Text = name,
+        Font = Enum.Font.GothamBold })
+    local val = txt({ Parent = r, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 8),
+        Size = UDim2.fromOffset(80, 18), TextXAlignment = Enum.TextXAlignment.Right, Font = Enum.Font.GothamBold,
+        TextColor3 = T.accent })
+    local track = new("Frame", { Parent = r, Position = UDim2.new(0, 14, 0, 41), Size = UDim2.new(1, -28, 0, 6),
+        BackgroundColor3 = T.off })
+    corner(track, 0, 1)
+    local fill = new("Frame", { Parent = track, Size = UDim2.fromScale(0, 1), BackgroundColor3 = WHITE })
+    corner(fill, 0, 1)
+    grad(fill)
+    local value = math.clamp(tonumber(cfg.values[key]) or default, min, max)
+    local function render()
+        fill.Size = UDim2.fromScale((value - min) / (max - min), 1)
+        val.Text = tostring(value)
+        cb(value)
+    end
+    local dragging = false
+    local function setFrom(x)
+        local a = math.clamp((x - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
+        local v = math.floor(min + (max - min) * a + 0.5)
+        if v ~= value then
+            value = v
+            cfg.values[key] = v
+            scheduleSave()
+            render()
+        end
+    end
+    local function isPointer(i)
+        return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch
+    end
+    bind(track.InputBegan, function(i)
+        if isPointer(i) then
+            dragging = true
+            setFrom(i.Position.X)
+        end
+    end)
+    bind(UIS.InputChanged, function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+            setFrom(i.Position.X)
+        end
+    end)
+    bind(UIS.InputEnded, function(i)
+        if isPointer(i) then dragging = false end
+    end)
+    render()
+end
+
+----------------------------------------------------------------------
+-- logique : pet, ailments, lieux
+----------------------------------------------------------------------
+local ORDER = { "sleepy", "hungry", "thirsty", "dirty", "toilet", "bored", "sick" }
+local AREAS = {
+    school = { dest = "School" },
+    salon = { dest = "Salon" },
+    pizza_party = { dest = "PizzaShop" },
+    camping = { dest = "MainMap", path = { "Campsite", "CampsiteOrigin" } },
+    beach_party = { dest = "MainMap", path = { "Beach", "BeachPartyNavTarget" } },
+    bored = { dest = "MainMap", path = { "Park", "BoredAilmentTarget" } },
+}
+local blocked = {}
+local lastHome = 0
+
+local function farming()
+    return alive and (flags.ail or flags.petfarm)
+end
+
+local function primaryPet()
+    local EP = M("EquippedPets")
+    if not EP then return nil end
+    local ok, list = pcall(EP.get_equipped_char_wrappers)
+    if not ok or type(list) ~= "table" then return nil end
+    return (list.wrappers or list)[1]
+end
+
+local function ailmentKinds(unique)
+    local am = cd("ailments_manager")
+    local t = am and am.ailments and am.ailments[unique]
+    local kinds = {}
+    if type(t) == "table" then
+        for key, a in pairs(t) do
+            if type(a) == "table" then kinds[tostring(a.kind or key)] = true end
+        end
+    end
+    return kinds
+end
+
+local function currentLocationId()
+    local IM = M("InteriorsM")
+    if not IM then return nil end
+    local ok, loc = pcall(IM.get_current_location)
+    if not ok then return nil end
+    if type(loc) == "table" then
+        return tostring(loc.destination_id or loc.interior_name or loc.name or loc.id)
+    end
+    return tostring(loc)
+end
+
+local function travel(dest)
+    if currentLocationId() == dest then return true end
+    local IM = M("InteriorsM")
+    if not IM then return false end
+    local opts = dest == "housing" and { house_owner = LP } or {}
+    local ok, err = pcall(IM.enter_smooth, dest, "MainDoor", opts)
+    if not ok then
+        log("enter_smooth(" .. dest .. "): " .. tostring(err))
+        return false
+    end
+    for _ = 1, 40 do
+        if currentLocationId() == dest then return true end
+        task.wait(0.5)
+    end
+    log("arrivée à " .. dest .. " non confirmée (lieu: " .. tostring(currentLocationId()) .. ")")
+    return false
+end
+
+local function moveTo(hrp, pos)
+    hrp.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
+    hrp.AssemblyLinearVelocity = Vector3.zero
+end
+
+local function bringPet(pet, hrp)
+    local c = pet and pet.char
+    local phrp = c and c:FindFirstChild("HumanoidRootPart")
+    if phrp and (phrp.Position - hrp.Position).Magnitude > 10 then
+        pcall(function() phrp.CFrame = hrp.CFrame * CFrame.new(3, 0, 0) end)
+    end
+end
+
+local function waitCleared(pet, kind, timeout, keepNear)
+    local t0 = os.clock()
+    while farming() and os.clock() - t0 < timeout do
+        if not ailmentKinds(pet.pet_unique)[kind] then
+            log("'" .. kind .. "' terminé")
+            return true
+        end
+        if keepNear then keepNear() end
+        task.wait(1)
+    end
+    return false
+end
+
+local function findInteraction(kind)
+    local IE, F = M("InteractionsEngine"), Furn()
+    if not IE or not F then return nil end
+    local ok, list = pcall(function() return IE:get_interactions() end)
+    if not ok or type(list) ~= "table" then return nil end
+    for _, it in ipairs(list) do
+        local okv, vis = pcall(function() return it:get_visibility() and not it:is_hidden() end)
+        if okv and vis and it.tag == kind then
+            local model = it.part and it.part.Parent and it.part.Parent.Parent
+            if model then
+                local okm, valid = pcall(F.is_furniture_model_valid, model, kind)
+                if okm and valid then return it end
+            end
+        end
+    end
+    return nil
+end
+
+local function useFurniture(pet, kind, pos)
+    local hrp = getHRP()
+    if not hrp then return false end
+    log("'" .. kind .. "': meuble trouvé")
+    moveTo(hrp, pos)
+    bringPet(pet, hrp)
+    local it
+    for _ = 1, 24 do
+        task.wait(0.25)
+        it = findInteraction(kind)
+        if it then break end
+    end
+    local UI = M("UIManager")
+    local app = UI and UI.apps and UI.apps.InteractionsApp
+    if not it or not app then
+        log("'" .. kind .. "': " .. (it and "InteractionsApp introuvable" or "aucune interaction visible"))
+        return false
+    end
+    task.spawn(function()
+        local ok, err = pcall(function()
+            app:call_on_selected(it, function(p) return it.on_selected(p, pet) end)
+        end)
+        if not ok then log("call_on_selected: " .. tostring(err)) end
+    end)
+    return waitCleared(pet, kind, 75)
+end
+
+local function doArea(pet, kind, area)
+    log("'" .. kind .. "': direction " .. area.dest)
+    if not travel(area.dest) then return false end
+    task.wait(2)
+    local pos
+    if area.path then
+        local node = workspace:WaitForChild("StaticMap", 15)
+        for _, name in ipairs(area.path) do
+            node = node and node:WaitForChild(name, 10)
+        end
+        if not node then
+            log("cible StaticMap." .. table.concat(area.path, ".") .. " introuvable")
+            return false
+        end
+        pos = node.Position
+    end
+    return waitCleared(pet, kind, 90, function()
+        local hrp = getHRP()
+        if not hrp then return end
+        if pos and (hrp.Position - pos).Magnitude > 25 then moveTo(hrp, pos) end
+        local current = primaryPet()
+        if current and current.pet_unique == pet.pet_unique then bringPet(current, hrp) end
+    end)
+end
+
+local function doneOrBlock(ok, kind)
+    if ok then
+        stats.done = stats.done + 1
+    else
+        blocked[kind] = os.clock() + 90
+    end
+end
+
+local function ailmentStep()
+    local pet = primaryPet()
+    if not pet then
+        logOnce("nopet", "aucun pet équipé", 30)
+        return
+    end
+    local kinds = ailmentKinds(pet.pet_unique)
+    if not next(kinds) then return end
+    local now = os.clock()
+
+    for kind in pairs(kinds) do
+        local area = AREAS[kind]
+        if area then
+            if (blocked[kind] or 0) < now then
+                doneOrBlock(doArea(pet, kind, area), kind)
+                return
+            end
+        elseif not table.find(ORDER, kind) then
+            logOnce("unk_" .. kind, "'" .. kind .. "' pas automatisé, à faire à la main", 120)
+        end
+    end
+
+    if flags.home and currentLocationId() ~= "housing" then
+        if now - lastHome > 25 then
+            lastHome = now
+            travel("housing")
+        end
+        return
+    end
+    local F = Furn()
+    if not F then return end
+    for _, kind in ipairs(ORDER) do
+        -- "bored" est traité par AREAS
+        if kinds[kind] and not AREAS[kind] and (blocked[kind] or 0) < now then
+            local ok, r = pcall(F.find_furniture_position, kind)
+            local pos = nil
+            if ok and typeof(r) == "Vector3" then pos = r end
+            if ok and typeof(r) == "CFrame" then pos = r.Position end
+            if pos then
+                doneOrBlock(useFurniture(pet, kind, pos), kind)
+                return
+            end
+            logOnce("nofurn_" .. kind, "pas de meuble pour '" .. kind .. "' ici", 60)
+            blocked[kind] = now + 60
+        end
+    end
+end
+
+----------------------------------------------------------------------
+-- logique : œufs et cycle des pets
+----------------------------------------------------------------------
+local MAX_AGE = 6
+local RARITY = { common = 1, uncommon = 2, rare = 3, ultra_rare = 4, legendary = 5 }
+local shop = { reserve = 500, maxBuys = 5, bought = 0, rejected = {}, buying = false }
+local noPet = 0
+
+local function ownedPets()
+    local inv = cd("inventory")
+    if type(inv) == "table" and type(inv.pets) == "table" then return inv.pets end
+    return nil
+end
+
+local function entryOf(kind)
+    local db = M("InventoryDB")
+    return db and db.pets and db.pets[kind]
+end
+
+-- Œufs à prix en Bucks. Le dump ne dit pas lesquels sont en vente : le serveur tranche.
+local function eggCatalog()
+    local db = M("InventoryDB")
+    local out = {}
+    if not db or not db.pets then return out end
+    local gumball
+    local E = M("EggEvent")
+    if E then
+        local ok, item = pcall(E.get_gumball_machine_item)
+        gumball = ok and item and item.id
+    end
+    for kind, e in pairs(db.pets) do
+        if e.is_egg and type(e.cost) == "number" and e.cost > 0
+            and (e.currency_id == nil or e.currency_id == "money") then
+            table.insert(out, { kind = kind, name = e.name or kind, cost = e.cost,
+                rarity = e.rarity or "?", gumball = kind == gumball })
+        end
+    end
+    table.sort(out, function(a, b)
+        if a.gumball ~= b.gumball then return a.gumball end
+        local ra, rb = RARITY[a.rarity] or 0, RARITY[b.rarity] or 0
+        if ra ~= rb then return ra > rb end
+        if a.cost ~= b.cost then return a.cost > b.cost end
+        return a.kind < b.kind
+    end)
+    return out
+end
+
+-- cfg.values.egg : "best", "cheap" ou le kind d'un œuf
+local function chooseEgg()
+    local money = tonumber(cd("money"))
+    if not money then return nil end
+    local choice = cfg.values.egg or "best"
+    local cheapest
+    for _, e in ipairs(eggCatalog()) do
+        if not shop.rejected[e.kind] and money - e.cost >= shop.reserve then
+            if choice == "best" or choice == e.kind then return e end
+            if choice == "cheap" and (not cheapest or e.cost < cheapest.cost) then cheapest = e end
+        end
+    end
+    return cheapest
+end
+
+local function countKind(kind)
+    local n = 0
+    for _, p in pairs(ownedPets() or {}) do
+        if p.id == kind then n = n + 1 end
+    end
+    return n
+end
+
+local function buyEgg()
+    if shop.buying then return false end
+    if shop.bought >= shop.maxBuys then
+        logOnce("maxbuys", "limite d'achats atteinte (" .. shop.maxBuys .. ")", 120)
+        return false
+    end
+    if not ownedPets() then
+        logOnce("noinv", "inventaire illisible, achat bloqué", 60)
+        return false
+    end
+    local egg = chooseEgg()
+    if not egg then
+        logOnce("noegg", "aucun œuf achetable (solde, réserve ou refus serveur)", 60)
+        return false
+    end
+    shop.buying = true
+    local before = countKind(egg.kind)
+    log("achat: " .. egg.name .. " ($" .. egg.cost .. ")")
+    local ok, res = pcall(function()
+        return remote("ShopAPI/BuyItem"):InvokeServer("pets", egg.kind, { buy_count = 1 })
+    end)
+    local success = ok and res == "success"
+    if success then
+        shop.bought = shop.bought + 1
+        for _ = 1, 32 do
+            if countKind(egg.kind) > before then break end
+            task.wait(0.25)
+        end
+        toast("Acheté: " .. egg.name, "good")
+    else
+        shop.rejected[egg.kind] = true
+        log("achat refusé (" .. egg.kind .. "): " .. tostring(res))
+    end
+    shop.buying = false
+    return success
+end
+
+local function equip(unique)
+    local hrp = getHRP()
+    if not hrp then return false end
+    local ok, err = pcall(function()
+        return remote("ToolAPI/Equip"):InvokeServer(unique, { spawn_cframe = hrp.CFrame })
+    end)
+    if not ok then
+        log("ToolAPI/Equip: " .. tostring(err))
+        return false
+    end
+    for _ = 1, 32 do
+        local w = primaryPet()
+        if w and w.pet_unique == unique then return true end
+        task.wait(0.25)
+    end
+    log("équipement non confirmé")
+    return false
+end
+
+local function findOwned(wantEgg)
+    local best
+    for unique, p in pairs(ownedPets() or {}) do
+        local e = entryOf(p.id)
+        if e and (e.is_egg == true) == wantEgg then
+            local age = p.properties and p.properties.age
+            if wantEgg then
+                if p.id == cfg.values.egg then return unique end
+                best = best or unique
+            elseif not e.is_doll and type(age) == "number" and age < MAX_AGE then
+                return unique
+            end
+        end
+    end
+    return best
+end
+
+-- true = le pet équipé est le bon
+local function petCycle()
+    local pets = ownedPets()
+    if not pets then return false end
+    local w = primaryPet()
+    if w then
+        noPet = 0
+        local p = pets[w.pet_unique]
+        local e = p and entryOf(p.id)
+        if not e then return false end
+        if e.is_egg then return true end
+        local age = p.properties and p.properties.age
+        if flags.grow and type(age) == "number" and age < MAX_AGE then return true end
+    else
+        -- le pet disparaît brièvement à l'éclosion et au changement de lieu
+        noPet = noPet + 1
+        if noPet < 4 then return false end
+    end
+
+    local target = findOwned(true)
+    if not target and flags.autobuy and buyEgg() then target = findOwned(true) end
+    if not target and flags.grow then target = findOwned(false) end
+    if not target then
+        logOnce("notarget", "aucun œuf ni pet à farmer", 60)
+        return false
+    end
+    if equip(target) then noPet = 0 end
+    return false
+end
+
+----------------------------------------------------------------------
+-- pages
+----------------------------------------------------------------------
+local walkSpeed, jumpPower = 24, 60
+local statLbl = {}
+local ailHolder
+
+do -- Farm
+    local page = addTab("Farm", "⚡")
+    Section(page, "Session")
+    local holder = new("Frame", { Parent = page, Size = UDim2.new(1, 0, 0, 108), BackgroundTransparency = 1,
+        LayoutOrder = nextOrder() })
+    new("UIGridLayout", { Parent = holder, CellSize = UDim2.new(1 / 3, -6, 0, 50), CellPadding = UDim2.fromOffset(8, 8),
+        SortOrder = Enum.SortOrder.LayoutOrder })
+    for i, n in ipairs({ "Bucks", "Gagné", "Ailments", "Terminés", "Paies", "Uptime" }) do
+        local c = new("Frame", { Parent = holder, BackgroundColor3 = T.card, LayoutOrder = i })
+        corner(c, 10)
+        txt({ Parent = c, Position = UDim2.fromOffset(10, 5), Size = UDim2.new(1, -10, 0, 14), Text = n,
+            TextSize = 10, TextColor3 = T.sub })
+        statLbl[n] = txt({ Parent = c, Position = UDim2.fromOffset(10, 21), Size = UDim2.new(1, -10, 0, 22),
+            Text = "0", Font = Enum.Font.GothamBlack, TextSize = 16 })
+    end
+
+    Section(page, "Ailments")
+    Toggle(page, "ail", "Auto Ailments", "meubles de la maison et lieux du jeu", false, function(v)
+        if v then blocked = {} end
+        log("Auto Ailments " .. (v and "ON" or "OFF"))
+    end)
+    Toggle(page, "home", "Rester dans ma maison", "y retourne pour les soins aux meubles", true)
+
+    Section(page, "Argent & XP")
+    Toggle(page, "pay", "Auto Paycheck", "paie de temps de jeu", false)
+    Toggle(page, "idle", "Auto XP du pen", "valide l'XP des pets du pen", false)
+
+    Section(page, "Manuel")
+    Button(page, "Réclamer la paie", "PayAPI/Collect une fois", "CLAIM", function()
+        local ok = fire("PayAPI/Collect")
+        toast(ok and "Paie demandée" or "Remote introuvable", ok and "good" or "bad")
+    end)
+    Button(page, "Valider l'XP du pen", "CommitAllProgression une fois", "COMMIT", function()
+        local ok = fire("IdleProgressionAPI/CommitAllProgression", true)
+        toast(ok and "Demande envoyée" or "Remote introuvable", ok and "good" or "bad")
+    end)
+end
+
+do -- Eggs
+    local page = addTab("Eggs", "🥚")
+    Section(page, "Auto Farm Pet")
+    Toggle(page, "petfarm", "Auto Farm Pet", "équipe un œuf et fait ses ailments", false, function(v)
+        if v then blocked = {} end
+        log("Auto Farm Pet " .. (v and "ON" or "OFF"))
+    end)
+    Toggle(page, "grow", "Élever après éclosion", "garde le pet jusqu'à Full Grown", true)
+
+    Section(page, "Achat (Bucks uniquement)")
+    Toggle(page, "autobuy", "Auto Buy Egg", "achète quand tu n'as plus d'œuf", false, function(v)
+        if v then shop.rejected, shop.bought = {}, 0 end
+    end)
+    Slider(page, "reserve", "Bucks à garder", 0, 5000, 500, function(v) shop.reserve = v end)
+    Slider(page, "maxBuys", "Achats max par session", 1, 50, 5, function(v) shop.maxBuys = v end)
+
+    local selected = txt({ Parent = page, Size = UDim2.new(1, 0, 0, 20), Font = Enum.Font.GothamBold,
+        TextColor3 = T.good, LayoutOrder = nextOrder() })
+    local function showChoice()
+        local kind = cfg.values.egg or "best"
+        local e = entryOf(kind)
+        local label = kind == "best" and "Meilleur auto" or kind == "cheap" and "Le moins cher" or (e and e.name) or kind
+        selected.Text = "Œuf choisi : " .. label
+    end
+    local function selectEgg(kind)
+        cfg.values.egg = kind
+        scheduleSave()
+        showChoice()
+    end
+    showChoice()
+    Button(page, "Acheter 1 œuf", "l'œuf choisi, une fois", "BUY", function()
+        if not buyEgg() then toast("Pas acheté, voir Log", "warn") end
+    end)
+
+    Section(page, "Choix de l'œuf")
+    Button(page, "Meilleur auto", "gumball, puis rareté, puis prix", "CHOISIR", function() selectEgg("best") end)
+    Button(page, "Le moins cher", "pour farmer beaucoup", "CHOISIR", function() selectEgg("cheap") end)
+    local catalog = eggCatalog()
+    for _, e in ipairs(catalog) do
+        Button(page, e.name, "$" .. e.cost .. "  -  " .. e.rarity .. (e.gumball and "  -  gumball" or ""),
+            "CHOISIR", function() selectEgg(e.kind) end)
+    end
+    if #catalog == 0 then log("InventoryDB: aucun œuf trouvé") end
+end
+
+do -- Ailments (lecture)
+    local page = addTab("Ailments", "🐾")
+    Section(page, "Ailments actifs de tes pets")
+    ailHolder = new("Frame", { Parent = page, Size = UDim2.new(1, 0, 0, 0), BackgroundTransparency = 1,
+        AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = nextOrder() })
+    new("UIListLayout", { Parent = ailHolder, Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder })
+end
+
+do -- Téléport
+    local page = addTab("Téléport", "🧭")
+    Section(page, "Lieux (InteriorsM.enter_smooth)")
+    for _, p in ipairs({
+        { "Ma maison", "housing" }, { "Carte principale", "MainMap" }, { "Quartier", "Neighborhood" },
+        { "Hôpital", "Hospital" }, { "Supermarché", "Supermarket" }, { "Salon", "Salon" },
+        { "École", "School" }, { "Pizzeria", "PizzaShop" }, { "Crèche", "Nursery" },
+        { "Boutique de pets", "PetShop" }, { "Boutique de jouets", "ToyShop" }, { "Cat Café", "CatCafe" },
+    }) do
+        Button(page, p[1], "destination: " .. p[2], "GO", function()
+            log("téléport " .. p[2] .. (travel(p[2]) and " ok" or " échec"))
+        end)
+    end
+end
+
+do -- Joueur
+    local page = addTab("Joueur", "👤")
+    Section(page, "Mouvement")
+    Toggle(page, "afk", "Anti-AFK", "évite le kick pour inactivité", true)
+    Toggle(page, "ijump", "Infinite Jump", "saut en l'air", false)
+    local ghosted = {}
+    Toggle(page, "noclip", "Noclip", "traverse les murs", false, function(v)
+        if v then return end
+        for part in pairs(ghosted) do
+            if part.Parent then part.CanCollide = true end
+        end
+        table.clear(ghosted)
+    end)
+    bind(RunService.Stepped, function()
+        local c = flags.noclip and getChar()
+        if not c then return end
+        for _, p in ipairs(c:GetDescendants()) do
+            if p:IsA("BasePart") and p.CanCollide then
+                ghosted[p] = true
+                p.CanCollide = false
+            end
+        end
+    end)
+    Toggle(page, "speed", "Custom WalkSpeed", "applique la vitesse du slider", false, function(v)
+        local h = getHum()
+        if not v and h then h.WalkSpeed = 16 end
+    end)
+    Slider(page, "walkSpeed", "WalkSpeed", 16, 120, 24, function(v) walkSpeed = v end)
+    Toggle(page, "jump", "Custom JumpPower", "applique la hauteur du slider", false, function(v)
+        local h = getHum()
+        if not v and h then h.JumpPower = 50 end
+    end)
+    Slider(page, "jumpPower", "JumpPower", 50, 200, 60, function(v) jumpPower = v end)
+end
+
+do -- Log
+    local page = addTab("Log", "📜")
+    Section(page, "Journal")
+    Button(page, "Copier le log", "copie tout dans le presse-papier", "COPY", function()
+        if setclipboard then
+            setclipboard(table.concat(logLines, "\n"))
+            toast("Log copié", "good")
+        else
+            toast("setclipboard absent", "warn")
+        end
+    end)
+    Button(page, "Vider le log", "efface le journal", "CLEAR", function()
+        table.clear(logLines)
+        logBox.Text = ""
+    end)
+    logBox = new("TextLabel", { Parent = page, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundColor3 = T.card, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top, Font = Enum.Font.Code, TextSize = 11, TextColor3 = T.sub,
+        Text = table.concat(logLines, "\n"), LayoutOrder = nextOrder() })
+    corner(logBox, 10)
+    new("UIPadding", { Parent = logBox, PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10),
+        PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8) })
+end
+
+do -- Hub
+    local page = addTab("Hub", "⚙")
+    Section(page, "Hub")
+    Button(page, "Rejoindre le jeu", "relance une session", "REJOIN", function()
+        pcall(function() TeleportService:Teleport(game.PlaceId, LP) end)
+    end)
+    Button(page, "Sauvegarder la config", "toggles et sliders", "SAVE", function()
+        local ok = saveNow()
+        toast(ok and "Config sauvegardée" or "Échec de sauvegarde", ok and "good" or "warn")
+    end)
+    Button(page, "Détruire le hub", "coupe tout et supprime l'interface", "CLOSE", function()
+        if env.__AdoptHub then env.__AdoptHub() end
+    end)
+end
+
+----------------------------------------------------------------------
+-- affichage des ailments
+----------------------------------------------------------------------
+local function collectAilments()
+    local list = {}
+    local am = cd("ailments_manager")
+    local all = am and am.ailments
+    if type(all) ~= "table" then return list end
+    local pets = ownedPets() or {}
+    for unique, ails in pairs(all) do
+        if type(ails) == "table" then
+            local pet = pets[unique]
+            local label = pet and tostring(pet.id) or ("pet " .. string.sub(tostring(unique), 1, 6))
+            for key, a in pairs(ails) do
+                if type(a) == "table" then
+                    local p = tonumber(a.progress) or 0
+                    local rate, ts = tonumber(a.rate) or 0, tonumber(a.rate_timestamp) or 0
+                    if rate > 0 and ts > 0 then p = p + (workspace:GetServerTimeNow() - ts) * rate end
+                    table.insert(list, { pet = label, kind = tostring(a.kind or key), p = math.clamp(p, 0, 1) })
+                end
+            end
+        end
+    end
+    table.sort(list, function(x, y)
+        if x.pet ~= y.pet then return x.pet < y.pet end
+        return x.kind < y.kind
+    end)
+    return list
+end
+
+local function renderAilments(list)
+    for _, c in ipairs(ailHolder:GetChildren()) do
+        if c:IsA("Frame") then c:Destroy() end
+    end
+    for i, a in ipairs(list) do
+        local r = new("Frame", { Parent = ailHolder, Size = UDim2.new(1, 0, 0, 46), BackgroundColor3 = T.card,
+            LayoutOrder = i })
+        corner(r, 10)
+        txt({ Parent = r, Position = UDim2.fromOffset(14, 6), Size = UDim2.new(1, -90, 0, 16),
+            Text = a.pet .. "  -  " .. a.kind, Font = Enum.Font.GothamBold, TextSize = 12 })
+        txt({ Parent = r, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 6),
+            Size = UDim2.fromOffset(60, 16), TextXAlignment = Enum.TextXAlignment.Right,
+            Text = math.floor(a.p * 100) .. "%", Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = T.accent })
+        local track = new("Frame", { Parent = r, Position = UDim2.new(0, 14, 0, 30), Size = UDim2.new(1, -28, 0, 6),
+            BackgroundColor3 = T.off })
+        corner(track, 0, 1)
+        local fill = new("Frame", { Parent = track, Size = UDim2.fromScale(a.p, 1), BackgroundColor3 = WHITE })
+        corner(fill, 0, 1)
+        grad(fill)
+    end
+end
+
+----------------------------------------------------------------------
+-- boucles
+----------------------------------------------------------------------
+local function loop(name, interval, enabled, fn)
+    task.spawn(function()
+        while alive do
+            if enabled() then
+                local ok, err = pcall(fn)
+                if not ok then
+                    log(name .. ": " .. tostring(err))
+                    task.wait(2)
+                end
+            end
+            task.wait(interval)
+        end
+    end)
+end
+
+-- une seule boucle pour le farm : pas d'actions concurrentes sur le personnage
+loop("farm", 2, farming, function()
+    if flags.petfarm and not petCycle() then return end
+    ailmentStep()
+end)
+loop("pay", 25, function() return flags.pay end, function()
+    if fire("PayAPI/Collect") then stats.pay = stats.pay + 1 end
+end)
+loop("idle", 45, function() return flags.idle end, function()
+    fire("IdleProgressionAPI/CommitAllProgression", true)
+end)
+
+bind(LP.Idled, function()
+    if flags.afk then
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end
+end)
+bind(UIS.JumpRequest, function()
+    local h = flags.ijump and getHum()
+    if h then h:ChangeState(Enum.HumanoidStateType.Jumping) end
+end)
+bind(RunService.Heartbeat, function()
+    local h = getHum()
+    if not h then return end
+    if flags.speed then h.WalkSpeed = walkSpeed end
+    if flags.jump then
+        h.UseJumpPower = true
+        h.JumpPower = jumpPower
+    end
+end)
+
+loop("stats", 1, function() return true end, function()
+    local money = tonumber(cd("money"))
+    if money then
+        stats.startMoney = stats.startMoney or money
+        statLbl.Bucks.Text = comma(money)
+        statLbl["Gagné"].Text = comma(money - stats.startMoney)
+    end
+    local list = collectAilments()
+    if ailHolder.Parent.Visible then renderAilments(list) end
+    statLbl.Ailments.Text = tostring(#list)
+    statLbl["Terminés"].Text = tostring(stats.done)
+    statLbl.Paies.Text = tostring(stats.pay)
+    local s = math.floor(os.clock() - stats.start)
+    statLbl.Uptime.Text = string.format("%02d:%02d:%02d", s // 3600, (s // 60) % 60, s % 60)
+end)
+
+----------------------------------------------------------------------
+-- bouton rond, ouverture/fermeture, drag
+----------------------------------------------------------------------
+local orb = new("ImageButton", { Name = "Orb", Parent = gui, Position = UDim2.new(0, 20, 0.42, 0),
+    Size = UDim2.fromOffset(62, 62), BackgroundColor3 = T.panel, Image = ICON, ScaleType = Enum.ScaleType.Crop,
+    AutoButtonColor = false, BorderSizePixel = 0 })
+corner(orb, 0, 0.5)
+local orbGrad = grad(new("UIStroke", { Parent = orb, Thickness = 3, Color = WHITE,
+    ApplyStrokeMode = Enum.ApplyStrokeMode.Border }))
+local dot = new("Frame", { Parent = orb, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -2, 0, 2),
+    Size = UDim2.fromOffset(14, 14), BackgroundColor3 = T.good, Visible = false, ZIndex = 3 })
+corner(dot, 0, 1)
+
+bind(RunService.RenderStepped, function(dt)
+    orbGrad.Rotation = (orbGrad.Rotation + dt * 90) % 360
+    dot.Visible = (flags.ail or flags.petfarm or flags.pay or flags.idle) == true
+end)
+
+local function baseScale()
+    local cam = workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+    return math.clamp(math.min(vp.X / 660, vp.Y / 440), 0.5, 1)
+end
+
+local isOpen = false
+local function setOpen(v)
+    if v == isOpen or not alive then return end
+    isOpen = v
+    local bs = baseScale()
+    if v then
+        win.Visible = true
+        winScale.Scale = bs * 0.7
+        tw(winScale, 0.35, { Scale = bs }, Enum.EasingStyle.Back)
+        tw(win, 0.22, { GroupTransparency = 0 })
+    else
+        tw(winScale, 0.2, { Scale = bs * 0.75 }, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+        tw(win, 0.2, { GroupTransparency = 1 })
+        task.delay(0.22, function()
+            if not isOpen then win.Visible = false end
+        end)
+    end
+end
+
+local function drag(handle, target, onClick)
+    local dragging, moved, start, startPos = false, false, nil, nil
+    bind(handle.InputBegan, function(i)
+        if i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch then
+            return
+        end
+        dragging, moved, start, startPos = true, false, i.Position, target.Position
+        local c
+        c = i.Changed:Connect(function()
+            if i.UserInputState == Enum.UserInputState.End then
+                dragging = false
+                c:Disconnect()
+                if not moved and onClick then onClick() end
+            end
+        end)
+    end)
+    bind(UIS.InputChanged, function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+            local d = i.Position - start
+            if d.Magnitude > 5 then moved = true end
+            if moved then
+                target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+            end
+        end
+    end)
+end
+
+drag(orb, orb, function() setOpen(not isOpen) end)
+drag(header, win, nil)
+bind(closeBtn.MouseButton1Click, function() setOpen(false) end)
+bind(UIS.InputBegan, function(i, gp)
+    if not gp and i.KeyCode == Enum.KeyCode.RightShift then setOpen(not isOpen) end
+end)
+if workspace.CurrentCamera then
+    bind(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"), function()
+        if isOpen then winScale.Scale = baseScale() end
+    end)
+end
+
+----------------------------------------------------------------------
+-- nettoyage
+----------------------------------------------------------------------
+env.__AdoptHub = function()
+    alive = false
+    local h = getHum()
+    if h then
+        if flags.speed then h.WalkSpeed = 16 end
+        if flags.jump then h.JumpPower = 50 end
+    end
+    for k in pairs(flags) do flags[k] = false end
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    pcall(function() gui:Destroy() end)
+    env.__AdoptHub = nil
+end
+
+selectTab("Farm")
+task.delay(0.4, function() setOpen(true) end)
+log("Adopt Me Hub v3 chargé")
+if not fsysLoad then log("Fsys.load introuvable: stats et farm indisponibles") end
+toast("Adopt Me Hub chargé", "good")
